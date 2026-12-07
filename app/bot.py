@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from html import escape
 
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, BotCommand
 from telegram.error import NetworkError
@@ -27,6 +29,12 @@ from app.aemet import (
 )
 
 
+AEMET_CAIDA = (
+    "<h2>⚠️ AEMET no responde</h2>"
+    "<p>No he podido consultar los avisos. Prueba dentro de unos minutos.</p>"
+)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args:
@@ -44,7 +52,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         html = (
             f"<h2>❌ Provincia no encontrada</h2>\n"
-            f"<p>No encontré '<b>{query}</b>'.</p>\n"
+            f"<p>No encontré '<b>{escape(query)}</b>'.</p>\n"
             f"<p>Usa <code>/provincias</code> para ver las disponibles.</p>"
         )
         await send_rich(update.effective_chat.id, html)
@@ -72,7 +80,7 @@ async def suscribir(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not codigo:
         html = (
             f"<h2>❌ Provincia no encontrada</h2>\n"
-            f"<p>No encontré '<b>{query}</b>'. Usa <code>/provincias</code> para ver las disponibles.</p>"
+            f"<p>No encontré '<b>{escape(query)}</b>'. Usa <code>/provincias</code> para ver las disponibles.</p>"
         )
         await send_rich(update.effective_chat.id, html)
         return
@@ -104,7 +112,11 @@ async def alertas(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     loading = await update.message.reply_text("🔍 Consultando alertas de AEMET...")
 
-    alertas_list = get_alertas_provincia(user["provincia_code"], min_severity=MIN_NOTIFY_SEVERITY)
+    alertas_list = await asyncio.to_thread(get_alertas_provincia, user["provincia_code"], min_severity=MIN_NOTIFY_SEVERITY)
+    if alertas_list is None:
+        await send_rich(update.effective_chat.id, AEMET_CAIDA)
+        await loading.delete()
+        return
     if not alertas_list:
         html = f"<h2>✅ Sin alertas</h2>\n<p>No hay alertas activas para <b>{user['provincia_name']}</b>.</p>"
         await send_rich(update.effective_chat.id, html)
@@ -119,8 +131,8 @@ async def alertas(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def alertas_nacionales(update: Update, context: ContextTypes.DEFAULT_TYPE):
     loading = await update.message.reply_text("🔍 Consultando alertas nacionales...")
 
-    alertas_list = get_alertas_nacional(min_severity=MIN_NOTIFY_SEVERITY)
-    html = format_nacional_rich(alertas_list)
+    alertas_list = await asyncio.to_thread(get_alertas_nacional, min_severity=MIN_NOTIFY_SEVERITY)
+    html = AEMET_CAIDA if alertas_list is None else format_nacional_rich(alertas_list)
     await send_rich(update.effective_chat.id, html)
     await loading.delete()
 

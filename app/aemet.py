@@ -1,8 +1,11 @@
 import io
 import tarfile
+import unicodedata
+from html import escape
+
 import httpx
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timezone
 from app.config import AEMET_API_KEY
 
 AEMET_BASE = "https://opendata.aemet.es/opendata"
@@ -160,7 +163,8 @@ def _cap_tar_to_dicts(tar_bytes: bytes) -> list[dict]:
     return alerts
 
 
-def get_alertas_provincia(codigo: str, min_severity: str | None = None) -> list[dict]:
+def get_alertas_provincia(codigo: str, min_severity: str | None = None) -> list[dict] | None:
+    """Avisos activos de la provincia; None si AEMET no responde (no es lo mismo que «sin avisos»)."""
     try:
         ccaa = PROVINCIA_TO_CCAA.get(codigo)
         if not ccaa:
@@ -174,10 +178,10 @@ def get_alertas_provincia(codigo: str, min_severity: str | None = None) -> list[
         return alerts
     except Exception as e:
         print(f"Error obteniendo alertas para {codigo}: {e}")
-        return []
+        return None
 
 
-def get_alertas_nacional(min_severity: str | None = None) -> list[dict]:
+def get_alertas_nacional(min_severity: str | None = None) -> list[dict] | None:
     try:
         endpoint = "/api/avisos_cap/ultimoelaborado/area/esp"
         tar_bytes = _aemet_get_bytes(endpoint)
@@ -188,14 +192,20 @@ def get_alertas_nacional(min_severity: str | None = None) -> list[dict]:
         return alerts
     except Exception as e:
         print(f"Error obteniendo alertas nacionales: {e}")
-        return []
+        return None
 
 
 def _parse_dt(iso: str) -> datetime | None:
+    """Siempre con zona (UTC si no trae): mezclar fechas con y sin zona lanza TypeError al comparar."""
     try:
-        return datetime.fromisoformat(iso)
+        dt = datetime.fromisoformat(iso)
     except (ValueError, TypeError):
         return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+_DT_MAX = datetime.max.replace(tzinfo=timezone.utc)
+_DT_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def merge_alertas(alertas: list[dict]) -> list[dict]:
@@ -223,8 +233,8 @@ def merge_alertas(alertas: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for key in order:
         items = groups[key]
-        earliest = min(items, key=lambda x: _parse_dt(x.get("effective", "")) or datetime.max)
-        latest = max(items, key=lambda x: _parse_dt(x.get("expires", "")) or datetime.min)
+        earliest = min(items, key=lambda x: _parse_dt(x.get("effective", "")) or _DT_MAX)
+        latest = max(items, key=lambda x: _parse_dt(x.get("expires", "")) or _DT_MIN)
         base = dict(latest)
         base["effective"] = earliest.get("effective", "")
         base["expires"] = latest.get("expires", "")
@@ -242,48 +252,23 @@ def _fmt_dt(iso: str) -> str:
         return iso
 
 
-def format_alerta(alerta: dict) -> str:
-    event = alerta.get("event", "Alerta meteorológica")
-    severity = alerta.get("severity", "")
-    headline = alerta.get("headline", "")
-    description = alerta.get("description", "")
-    effective = _fmt_dt(alerta.get("effective", ""))
-    expires = _fmt_dt(alerta.get("expires", ""))
-    areas = alerta.get("areas", [])
-
-    severity_emoji = {
-        "Extreme": "🔴", "Severe": "🟠", "Moderate": "🟡", "Minor": "🟢"
-    }.get(severity, "⚪")
-    severity_label = SEVERITY_ES.get(severity, severity)
-    certainty = alerta.get("certainty", "")
-    certainty_label = CERTAINTY_ES.get(certainty, certainty)
-
-    msg = f"{severity_emoji} *{event}*\n"
-    msg += f"Nivel: {severity_label}"
-    if certainty_label:
-        msg += f" · {certainty_label}"
-    msg += "\n"
-    if headline:
-        msg += f"{headline}\n"
-    if description:
-        msg += f"\n{description[:500]}\n"
-    if areas:
-        msg += f"\n📍 Zonas: {', '.join(areas[:3])}"
-        if len(areas) > 3:
-            msg += f" (+{len(areas) - 3} más)"
-    if effective:
-        msg += f"\n🕐 Desde: {effective}"
-    if expires:
-        msg += f"\n🕐 Hasta: {expires}"
-
-    return msg
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFD", text.strip().lower())
+    return "".join(c for c in text if unicodedata.category(c) != "Mn")
 
 
 def search_provincia(query: str) -> str | None:
-    q = query.lower()
-    for nombre, codigo in PROVINCIAS.items():
-        if q in nombre.lower():
-            return codigo
+    """Sin acentos ni mayúsculas. Primero el nombre exacto, luego el que empieza así y luego el que lo contiene."""
+    q = _norm(query)
+    if not q:
+        return None
+    nombres = {_norm(nombre): codigo for nombre, codigo in PROVINCIAS.items()}
+    if q in nombres:
+        return nombres[q]
+    for match in (lambda n: n.startswith(q), lambda n: q in n):
+        found = [codigo for n, codigo in nombres.items() if match(n)]
+        if len(found) == 1:
+            return found[0]
     return None
 
 
@@ -296,13 +281,13 @@ SEVERITY_COLORS = {
 
 
 def format_alerta_rich(alerta: dict) -> str:
-    event = alerta.get("event", "Alerta meteorológica")
+    event = escape(alerta.get("event", "Alerta meteorológica"))
     severity = alerta.get("severity", "")
-    headline = alerta.get("headline", "")
-    description = alerta.get("description", "")
+    headline = escape(alerta.get("headline", ""))
+    description = escape(alerta.get("description", "")[:500])
     effective = _fmt_dt(alerta.get("effective", ""))
     expires = _fmt_dt(alerta.get("expires", ""))
-    areas = alerta.get("areas", [])
+    areas = [escape(a) for a in alerta.get("areas", [])]
     certainty = alerta.get("certainty", "")
 
     severity_emoji = {
@@ -324,7 +309,7 @@ def format_alerta_rich(alerta: dict) -> str:
 
     if description:
         html += "<details>\n<summary>Descripción completa</summary>\n"
-        html += f"<p>{description[:500]}</p>\n</details>\n"
+        html += f"<p>{description}</p>\n</details>\n"
 
     if areas:
         zonas = ", ".join(areas[:3])
@@ -402,8 +387,8 @@ def format_nacional_rich(alertas_list: list[dict]) -> str:
     for sev in ["Extreme", "Severe", "Moderate", "Minor"]:
         for a in by_severity[sev]:
             emoji = {"Extreme": "🔴", "Severe": "🟠", "Moderate": "🟡", "Minor": "🟢"}.get(sev, "⚪")
-            event = a.get("event", "Alerta")
-            areas = a.get("areas", [])
+            event = escape(a.get("event", "Alerta"))
+            areas = [escape(x) for x in a.get("areas", [])]
             zonas = ", ".join(areas[:2])
             if len(areas) > 2:
                 zonas += f" (+{len(areas) - 2})"

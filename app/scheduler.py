@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections import defaultdict
 from telegram.ext import ContextTypes
 from app import database as db
@@ -10,6 +11,8 @@ from app.aemet import (
     clear_tar_cache,
     MIN_NOTIFY_SEVERITY,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def check_and_notify(context: ContextTypes.DEFAULT_TYPE):
@@ -24,7 +27,7 @@ async def check_and_notify(context: ContextTypes.DEFAULT_TYPE):
         provincia_users[u["provincia_code"]].append(u["chat_id"])
 
     for codigo, chat_ids in provincia_users.items():
-        alertas = get_alertas_provincia(codigo, min_severity=MIN_NOTIFY_SEVERITY)
+        alertas = await asyncio.to_thread(get_alertas_provincia, codigo, min_severity=MIN_NOTIFY_SEVERITY)
         if not alertas:
             continue
 
@@ -44,7 +47,8 @@ async def check_and_notify(context: ContextTypes.DEFAULT_TYPE):
                     await send_rich(chat_id, html)
                     db.mark_alert_sent(chat_id, alert_id)
                 except Exception as e:
-                    print(f"Error enviando a {chat_id}: {e}")
+                    # Sin marcar como enviada: se reintenta en la siguiente vuelta.
+                    logger.warning("Error enviando a %s: %s", chat_id, e)
 
         await asyncio.sleep(1)
 
